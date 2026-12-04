@@ -44,19 +44,24 @@ Se $L(s)=\varnothing$, o jogador da vez é eliminado e o adversário vence. Cada
 
 ## 5.1.2 Exemplo de posição
 
-Considere a arena $V=\{a,b,c,x\}$ e $E=\{\{a,x\},\{a,c\},\{b,c\}\}$, ilustrada abaixo:
+Considere o caminho $A-u-x-B-v-w-c$, no qual os marcadores são $x$ e $c$, com $x$ iniciando. Os vértices $A$ e $B$ são apenas nomes de pontos do grafo. Na representação abaixo, `*` indica um bloco disponível e `#`, um espaço indisponível ou já utilizado:
 
 ```text
-    x             b (B)
-    |             |
-    a (A)---------c
+###c#
+###*#
+#A#*#
+#*xB#
+#####
 ```
 
-Inicialmente, $R=\{c,x\}$. Se $A$ escolher $a\to x$, $B$ poderá responder $b\to c$. Em seguida, $R$ estará vazio e $A$ não poderá sair de $x$, pois $a$ já foi utilizado; logo, essa linha termina na derrota de $A$.
+As conexões jogáveis formam a sequência $A-u-x-B-v-w-c$; os demais quadrados não pertencem a esse caminho. Inicialmente, $R=\{A,u,B,v,w\}$, e $x$ tem duas alternativas:
 
-Se, ao contrário, $A$ escolher $a\to c$, o único bloco adjacente a $b$ deixará de estar disponível antes do turno de $B$. O jogador $B$ ficará sem movimentos legais e $A$ vencerá imediatamente. A jogada $a\to c$ é, portanto, decisiva porque elimina a última rota do adversário, e não porque produz um percurso mais longo.
+- **Ramo perdedor para $x$:** após $x\to u$, $c$ é obrigado a jogar $c\to w$. Em seguida, $x\to A$ e $c\to v$. O marcador $x$ fica sem qualquer bloco disponível adjacente e $c$ vence.
+- **Ramo vencedor para $x$:** após $x\to B$, $c$ novamente só pode jogar $c\to w$. Agora, entretanto, $x$ responde $B\to v$. Como $v$ era o único movimento legal restante para $c$, o adversário fica sem jogada e $x$ vence.
 
-**Figura para a versão final:** representar a mesma arena em TikZ, destacando a jogada vencedora.
+Assim, a escolha inicial $x\to B$ é decisiva: permite que $x$ consuma o último bloco acessível a $c$, enquanto a alternativa em direção a $A$ conduz ao próprio isolamento.
+
+**Figura para a versão final:** representar a mesma arena em TikZ, destacando a sequência vencedora $x\to B\to v$ e as respostas obrigatórias de $c$.
 
 ## 5.1.3 Estratégia vencedora e problema de decisão
 

@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
-"""Simulador do TNT Run combinatório, com busca exata e heurística.
-
-Somente biblioteca padrão. Exemplos de uso:
+"""TNT Run combinatório: exemplo toy, partidas e busca com/sem poda.
 
     python3 tnt_run.py toy --trace
     python3 tnt_run.py play --a search --b greedy --depth 4
     python3 tnt_run.py experiment --max-n 7 --graphs 2 --csv resultados.csv
 
-Convenção dos valores: +1 = vitória do jogador DA VEZ; -1 = derrota.
-A busca exata não usa memoização nem armazena a árvore: apenas o ramo atual
-fica na pilha de recursão, como no argumento de pertinência a PSPACE.
+Valores: +1 = vitória do jogador DA VEZ; -1 = derrota.
+A busca exata (depth=None) não guarda a árvore nem usa memoização.
 """
 
 from __future__ import annotations
@@ -18,411 +15,362 @@ import argparse
 import csv
 import math
 import random
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
-Player = int  # 0 = A, 1 = B
-Heuristic = Callable[["Game", "State"], float]
-
 
 @dataclass(frozen=True)
 class State:
-    """Posição imutável: blocos livres, posições de A/B e jogador da vez."""
-
     remaining: frozenset[str]
-    positions: tuple[str, str]
-    turn: Player
+    positions: tuple[str, str]  # posições de A e B
+    turn: int                   # 0 = A, 1 = B
 
     @property
-    def current_vertex(self) -> str:
+    def current(self) -> str:
         return self.positions[self.turn]
 
 
 @dataclass
-class SearchStats:
+class Result:
+    value: float = 0
     nodes: int = 0
     terminals: int = 0
     cutoffs: int = 0
     max_depth: int = 0
-
-
-@dataclass
-class SearchOutcome:
-    value: float
-    stats: SearchStats
-    seconds: float
+    seconds: float = 0
 
 
 class Game:
-    """Arena estática; State guarda tudo o que muda durante a partida."""
-
-    def __init__(self, vertices: Iterable[str], edges: Iterable[tuple[str, str]]):
-        self.adjacency = {vertex: set() for vertex in vertices}
+    def __init__(
+        self,
+        vertices: Iterable[str],
+        edges: Iterable[tuple[str, str]],
+        layout: dict[str, tuple[int, int]] | None = None,
+        player_names: tuple[str, str] = ("A", "B"),
+    ):
+        self.adj = {v: set() for v in vertices}
+        self.layout = layout or {}  # vértice -> (linha, coluna), usado na visualização
+        self.player_names = player_names
         for u, v in edges:
-            if u == v:
-                raise ValueError("Laços não são permitidos.")
-            if u not in self.adjacency or v not in self.adjacency:
-                raise ValueError(f"Aresta com vértice desconhecido: {(u, v)}")
-            self.adjacency[u].add(v)
-            self.adjacency[v].add(u)
+            if u == v or u not in self.adj or v not in self.adj:
+                raise ValueError(f"Aresta inválida: {(u, v)}")
+            self.adj[u].add(v)
+            self.adj[v].add(u)
 
     @property
     def edge_count(self) -> int:
-        return sum(map(len, self.adjacency.values())) // 2
+        return sum(map(len, self.adj.values())) // 2
 
-    def initial_state(self, start_a: str, start_b: str) -> State:
-        if start_a == start_b:
-            raise ValueError("As posições iniciais devem ser distintas.")
-        if start_a not in self.adjacency or start_b not in self.adjacency:
-            raise ValueError("Posição inicial fora do grafo.")
-        remaining = frozenset(self.adjacency) - {start_a, start_b}
-        return State(remaining, (start_a, start_b), turn=0)
+    def player_name(self, turn: int) -> str:
+        return self.player_names[turn]
 
-    def legal_moves(self, state: State) -> tuple[str, ...]:
-        return tuple(sorted(self.adjacency[state.current_vertex] & state.remaining))
+    def initial_state(self, a: str, b: str) -> State:
+        if a == b or a not in self.adj or b not in self.adj:
+            raise ValueError("Posições iniciais inválidas.")
+        # Vértices isolados servem como espaços indisponíveis na visualização.
+        remaining = frozenset(v for v in self.adj if self.adj[v] or v in (a, b)) - {a, b}
+        return State(remaining, (a, b), turn=0)
 
-    def is_terminal(self, state: State) -> bool:
-        return not self.legal_moves(state)
+    def moves(self, state: State) -> tuple[str, ...]:
+        return tuple(sorted(self.adj[state.current] & state.remaining))
 
-    def winner(self, state: State) -> Player | None:
-        """Retorna o vencedor em um terminal; em outras posições, None."""
-        return 1 - state.turn if self.is_terminal(state) else None
+    def terminal(self, state: State) -> bool:
+        return not self.moves(state)
 
-    def apply_move(self, state: State, destination: str) -> State:
-        if destination not in self.legal_moves(state):
-            raise ValueError(f"Movimento ilegal: {destination} em {state}")
+    def winner(self, state: State) -> int | None:
+        return 1 - state.turn if self.terminal(state) else None
+
+    def apply(self, state: State, move: str) -> State:
+        if move not in self.moves(state):
+            raise ValueError(f"Movimento ilegal: {move}")
         positions = list(state.positions)
-        positions[state.turn] = destination
-        return State(
-            remaining=state.remaining - {destination},
-            positions=(positions[0], positions[1]),
-            turn=1 - state.turn,
-        )
+        positions[state.turn] = move
+        return State(state.remaining - {move}, tuple(positions), 1 - state.turn)
 
 
 def area_heuristic(game: Game, state: State) -> float:
-    """Diferença normalizada de área alcançável, na perspectiva da vez."""
-
-    def reachable(player: Player) -> int:
-        seen: set[str] = set()
-        stack = [state.positions[player]]
+    """Diferença de áreas alcançáveis, na perspectiva do jogador da vez."""
+    def area(player: int) -> int:
+        seen, stack = set(), [state.positions[player]]
         while stack:
-            vertex = stack.pop()
-            for neighbor in game.adjacency[vertex] & state.remaining:
+            for neighbor in game.adj[stack.pop()] & state.remaining:
                 if neighbor not in seen:
                     seen.add(neighbor)
                     stack.append(neighbor)
         return len(seen)
 
-    own = reachable(state.turn)
-    opponent = reachable(1 - state.turn)
-    return 0.0 if own + opponent == 0 else (own - opponent) / (own + opponent)
+    own, other = area(state.turn), area(1 - state.turn)
+    return 0.0 if own + other == 0 else (own - other) / (own + other)
 
 
 def search(
     game: Game,
     state: State,
-    *,
     depth: int | None = None,
     prune: bool = True,
-    heuristic: Heuristic = area_heuristic,
-    order_moves: bool = False,
+    heuristic: Callable[[Game, State], float] = area_heuristic,
     trace: bool = False,
-) -> SearchOutcome:
-    """Negamax com DFS. depth=None produz o valor exato da posição.
+) -> Result:
+    """Negamax em DFS; depth=None é exato, depth=N usa a heurística."""
+    result = Result()
 
-    Não há cache nem tabela de transposição. O histórico opcional é impresso,
-    e não guardado; use trace somente em árvores pequenas.
-    """
-
-    stats = SearchStats()
-
-    def log(level: int, message: str) -> None:
+    def log(level: int, text: str) -> None:
         if trace:
-            print("  " * level + message)
+            print("  " * level + text)
 
-    def ordered_moves(current: State) -> tuple[str, ...]:
-        moves = game.legal_moves(current)
-        if not order_moves:
-            return moves
-
-        def key(move: str) -> tuple[float, str]:
-            child = game.apply_move(current, move)
-            if game.is_terminal(child):
-                return (-math.inf, move)  # Vitórias imediatas primeiro.
-            # O filho é avaliado na perspectiva do adversário: menor é melhor.
-            return (area_heuristic(game, child), move)
-
-        return tuple(sorted(moves, key=key))
-
-    def visit(
-        current: State,
-        remaining_depth: int | None,
-        alpha: float,
-        beta: float,
-        level: int,
-    ) -> float:
-        stats.nodes += 1
-        stats.max_depth = max(stats.max_depth, level)
-        player = "AB"[current.turn]
+    def visit(s: State, d: int | None, alpha: float, beta: float, level: int) -> float:
+        result.nodes += 1
+        result.max_depth = max(result.max_depth, level)
+        player = game.player_name(s.turn)
         log(
             level,
-            f"{player}: A@{current.positions[0]} B@{current.positions[1]} "
-            f"R={sorted(current.remaining)}",
+            f"{player}: {game.player_name(0)}={s.positions[0]} "
+            f"{game.player_name(1)}={s.positions[1]} livres={sorted(s.remaining)}",
         )
 
-        moves = ordered_moves(current)
+        moves = game.moves(s)
         if not moves:
-            stats.terminals += 1
-            log(level, f"{player} sem movimentos => -1")
+            result.terminals += 1
+            log(level, f"{player} não tem jogada => -1")
             return -1
-        if remaining_depth == 0:
-            value = heuristic(game, current)
-            log(level, f"avaliação h={value:+.3f}")
+        if d == 0:
+            value = heuristic(game, s)
+            log(level, f"h={value:+.3f}")
             return value
 
         best = -math.inf
         for move in moves:
-            child = game.apply_move(current, move)
-            child_depth = None if remaining_depth is None else remaining_depth - 1
             log(level, f"{player} escolhe {move}")
-            value = -visit(child, child_depth, -beta, -alpha, level + 1)
-            log(level, f"{move} vale {value:+.3f} para {player}")
+            child_depth = None if d is None else d - 1
+            value = -visit(game.apply(s, move), child_depth, -beta, -alpha, level + 1)
+            log(level, f"{player} obtém {value:+.3f} após {move}")
             best = max(best, value)
-
             if prune:
                 alpha = max(alpha, best)
                 if alpha >= beta:
-                    stats.cutoffs += 1
-                    log(level, f"poda alfa-beta em {player}")
+                    result.cutoffs += 1
+                    log(level, "poda alfa-beta")
                     break
-
         return best
 
     started = time.perf_counter()
-    value = visit(state, depth, -math.inf, math.inf, 0)
-    return SearchOutcome(value, stats, time.perf_counter() - started)
+    result.value = visit(state, depth, -math.inf, math.inf, 0)
+    result.seconds = time.perf_counter() - started
+    return result
 
 
-def choose_move(
-    agent: str,
-    game: Game,
-    state: State,
-    rng: random.Random,
-    depth: int,
-) -> str:
-    """Política usada nas partidas: random, greedy ou search."""
-    moves = game.legal_moves(state)
-    if not moves:
-        raise ValueError("Não há movimento para escolher.")
+def choose_move(agent: str, game: Game, state: State, rng: random.Random, depth: int) -> str:
+    moves = game.moves(state)
     if agent == "random":
         return rng.choice(moves)
 
-    best_move = moves[0]
-    best_value = -math.inf
+    best_move, best_value = moves[0], -math.inf
     for move in moves:
-        child = game.apply_move(state, move)
+        child = game.apply(state, move)
         if agent == "greedy":
-            value = math.inf if game.is_terminal(child) else -area_heuristic(game, child)
-        else:
-            outcome = search(game, child, depth=max(0, depth - 1), prune=True)
-            value = -outcome.value
+            value = math.inf if game.terminal(child) else -area_heuristic(game, child)
+        else:  # search
+            value = -search(game, child, depth - 1).value
         if value > best_value:
             best_move, best_value = move, value
     return best_move
 
 
-def play_match(
-    game: Game,
-    state: State,
-    agent_a: str,
-    agent_b: str,
-    *,
-    depth: int = 4,
-    seed: int = 0,
-    show: bool = True,
-) -> Player:
-    """Joga uma partida completa e retorna 0 (A) ou 1 (B)."""
-    rng = random.Random(seed)
-    agents = (agent_a, agent_b)
+def play_match(game: Game, state: State, a: str, b: str, depth=4, seed=0, show=True) -> int:
+    rng, agents = random.Random(seed), (a, b)
     if show:
         print(render_state(game, state))
-
-    while not game.is_terminal(state):
-        player = state.turn
-        move = choose_move(agents[player], game, state, rng, depth)
+    while not game.terminal(state):
+        agent = agents[state.turn]
+        move = choose_move(agent, game, state, rng, depth)
         if show:
-            print(f"{'AB'[player]} ({agents[player]}) joga {move}\n")
-        state = game.apply_move(state, move)
+            print(f"\n{game.player_name(state.turn)} ({agent}) joga {move}")
+        state = game.apply(state, move)
         if show:
             print(render_state(game, state))
-
-    winner = game.winner(state)
-    assert winner is not None
     if show:
-        print(f"Vencedor: {'AB'[winner]}")
-    return winner
+        print(f"\nVencedor: {game.player_name(game.winner(state))}")
+    return game.winner(state)
 
 
 def toy_game() -> tuple[Game, State]:
-    """Exemplo do artigo: x-a-c-b, com A em a e B em b."""
-    game = Game("abcx", [("a", "x"), ("a", "c"), ("b", "c")])
-    return game, game.initial_state("a", "b")
-
-
-def render_state(game: Game, state: State) -> str:
-    """Visualização textual; o exemplo toy recebe um desenho especial."""
-    lines: list[str] = []
-    is_toy = (
-        set(game.adjacency) == {"a", "b", "c", "x"}
-        and game.adjacency["a"] == {"c", "x"}
-        and game.adjacency["b"] == {"c"}
-        and game.adjacency["c"] == {"a", "b"}
-        and game.adjacency["x"] == {"a"}
+    # Caminho jogável: A-u-x-B-v-w-c. Os demais quadrados são indisponíveis.
+    path = ["A", "u", "x", "B", "v", "w", "c"]
+    layout = {
+        "c": (0, 3), "w": (1, 3), "A": (2, 1), "v": (2, 3),
+        "u": (3, 1), "x": (3, 2), "B": (3, 3),
+    }
+    wall_coords = [
+        (row, column)
+        for row in range(5) for column in range(5)
+        if (row, column) not in layout.values()
+    ]
+    walls = [f"wall{i}" for i in range(len(wall_coords))]
+    layout.update(zip(walls, wall_coords))
+    game = Game(
+        path + walls,
+        list(zip(path, path[1:])),
+        layout,
+        player_names=("x", "c"),
     )
-    if is_toy:
-        def cell(vertex: str) -> str:
-            for player, name in enumerate("AB"):
-                if state.positions[player] == vertex:
-                    return f"{vertex}({name})"
-            return vertex if vertex in state.remaining else "·"
+    return game, game.initial_state("x", "c")
 
-        lines.extend(
-            [
-                f"    {cell('x'):<7}       {cell('b'):<7}",
-                "    |             |",
-                f"    {cell('a'):<7}-------{cell('c'):<7}",
-            ]
-        )
+
+def analyze_moves(game: Game, state: State) -> dict[str, float]:
+    """Valor exato de cada jogada na perspectiva de quem está na vez."""
+    return {move: -search(game, game.apply(state, move)).value for move in game.moves(state)}
+
+
+def render_state(
+    game: Game,
+    state: State,
+    analysis: dict[str, float] | None = None,
+    color: bool = False,
+) -> str:
+    """Tabuleiro */# à esquerda e conexões/jogadas à direita."""
+    if game.layout:
+        positions = {coord: vertex for vertex, coord in game.layout.items()}
+        rows = max(row for row, _ in positions)
+        columns = max(column for _, column in positions)
+        board = []
+        for row in range(rows + 1):
+            cells = []
+            for column in range(columns + 1):
+                vertex = positions.get((row, column))
+                cells.append(" " if vertex is None else "*" if vertex in state.remaining else "#")
+            board.append("".join(cells))
     else:
-        for vertex in sorted(game.adjacency):
-            lines.append(f"  {vertex}: {', '.join(sorted(game.adjacency[vertex]))}")
+        board = [f"{v}: {sorted(game.adj[v])}" for v in sorted(game.adj)]
 
-    lines.append(f"Vez: {'AB'[state.turn]} | Disponíveis: {sorted(state.remaining)}")
-    lines.append(f"Movimentos legais: {list(game.legal_moves(state))}")
+    connections = ", ".join(
+        f"{u}-{v}" for u in sorted(game.adj) for v in sorted(game.adj[u]) if u < v
+    )
+    info = [
+        f"Conexões: {connections}",
+        f"{game.player_name(0)}={state.positions[0]} | {game.player_name(1)}={state.positions[1]} | vez={game.player_name(state.turn)}",
+        f"Livres: {', '.join(sorted(state.remaining)) or 'nenhum'}",
+        f"Movimentos: {list(game.moves(state))}",
+    ]
+    if analysis:
+        info.append("Análise exata das jogadas:")
+        for move, value in analysis.items():
+            label = "vence" if value == 1 else "perde" if value == -1 else "estimativa"
+            text = f"  {game.player_name(state.turn)} → {move}: {label} ({value:+.0f})"
+            if color:
+                ansi = "\033[92m" if value == 1 else "\033[91m"
+                text = f"{ansi}{text}\033[0m"
+            info.append(text)
+
+    width = max(map(len, board))
+    lines = []
+    for index in range(max(len(board), len(info))):
+        left = board[index] if index < len(board) else ""
+        right = info[index] if index < len(info) else ""
+        lines.append(f"{left:<{width}}   {right}")
     return "\n".join(lines)
 
 
-def random_connected_game(rng: random.Random, n: int, density: float) -> Game:
-    """Gera um caminho e acrescenta arestas; portanto, sempre é conexo."""
-    vertices = [f"v{i}" for i in range(n)]
+def random_game(rng: random.Random, n: int, density: float) -> Game:
+    """Um caminho mais arestas aleatórias; portanto, sempre conexo."""
     edges = {(f"v{i}", f"v{i + 1}") for i in range(n - 1)}
-    for i in range(n):
-        for j in range(i + 2, n):
-            if rng.random() < density:
-                edges.add((f"v{i}", f"v{j}"))
-    return Game(vertices, edges)
+    edges.update(
+        (f"v{i}", f"v{j}")
+        for i in range(n) for j in range(i + 2, n)
+        if rng.random() < density
+    )
+    return Game([f"v{i}" for i in range(n)], edges)
 
 
-def run_experiments(args: argparse.Namespace) -> None:
-    if args.max_n < 4 or args.graphs < 1:
-        raise ValueError("Use --max-n >= 4 e --graphs >= 1.")
-    if not 0 <= args.density <= 1:
-        raise ValueError("A densidade deve estar entre 0 e 1.")
+def summary(result: Result) -> str:
+    return (
+        f"valor={result.value:+.0f} | nós={result.nodes} | terminais={result.terminals} "
+        f"| podas={result.cutoffs} | profundidade={result.max_depth}"
+    )
 
-    rng = random.Random(args.seed)
-    rows: list[dict[str, object]] = []
 
+def run_toy(args: argparse.Namespace) -> None:
+    game, state = toy_game()
+    print(render_state(game, state, analyze_moves(game, state), color=sys.stdout.isatty()))
+    plain = search(game, state, prune=False)
+    pruned = search(game, state, prune=True, trace=args.trace)
+    print(f"\nSem poda:  {summary(plain)}")
+    print(f"Com poda: {summary(pruned)}")
+    assert plain.value == pruned.value == 1
+
+
+def run_play(args: argparse.Namespace) -> None:
+    if args.depth < 1:
+        raise ValueError("A profundidade deve ser positiva.")
+    game, state = toy_game()
+    play_match(game, state, args.a, args.b, args.depth, args.seed)
+
+
+def run_experiment(args: argparse.Namespace) -> None:
+    if args.max_n < 4 or args.graphs < 1 or not 0 <= args.density <= 1:
+        raise ValueError("Use max-n >= 4, graphs >= 1 e 0 <= densidade <= 1.")
+    rng, rows = random.Random(args.seed), []
     for n in range(4, args.max_n + 1):
         for sample in range(args.graphs):
-            game = random_connected_game(rng, n, args.density)
+            game = random_game(rng, n, args.density)
             state = game.initial_state("v0", f"v{n - 1}")
-            plain = search(game, state, prune=False, order_moves=args.order)
-            pruned = search(game, state, prune=True, order_moves=args.order)
-            if plain.value != pruned.value:
-                raise AssertionError("Minimax e alfa-beta retornaram valores diferentes.")
-
-            row: dict[str, object] = {
-                "n": n,
-                "sample": sample,
-                "edges": game.edge_count,
+            plain, pruned = search(game, state, prune=False), search(game, state)
+            assert plain.value == pruned.value
+            rows.append({
+                "n": n, "sample": sample, "edges": game.edge_count,
                 "winner": "A" if plain.value == 1 else "B",
-                "plain_nodes": plain.stats.nodes,
-                "ab_nodes": pruned.stats.nodes,
-                "cutoffs": pruned.stats.cutoffs,
-                "plain_seconds": f"{plain.seconds:.8f}",
-                "ab_seconds": f"{pruned.seconds:.8f}",
-                "max_depth": plain.stats.max_depth,
-            }
-            rows.append(row)
+                "plain_nodes": plain.nodes, "ab_nodes": pruned.nodes,
+                "cutoffs": pruned.cutoffs, "plain_seconds": plain.seconds,
+                "ab_seconds": pruned.seconds, "max_depth": plain.max_depth,
+            })
             print(
-                f"n={n} grafo={sample} arestas={game.edge_count:2d} "
-                f"vencedor={row['winner']} | nós {plain.stats.nodes:5d} -> "
-                f"{pruned.stats.nodes:5d} | podas={pruned.stats.cutoffs:3d} | "
+                f"n={n} grafo={sample} vencedor={rows[-1]['winner']} | "
+                f"nós {plain.nodes} -> {pruned.nodes} | podas={pruned.cutoffs} | "
                 f"tempo {plain.seconds:.4f}s -> {pruned.seconds:.4f}s"
             )
-
     if args.csv:
         with Path(args.csv).open("w", newline="", encoding="utf-8") as handle:
             writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
             writer.writeheader()
             writer.writerows(rows)
-        print(f"\nCSV salvo em {args.csv}")
+        print(f"CSV salvo em {args.csv}")
 
 
-def run_toy(args: argparse.Namespace) -> None:
-    game, state = toy_game()
-    print(render_state(game, state))
-    print("\nBusca exata sem poda:")
-    plain = search(game, state, prune=False)
-    print(f"valor={plain.value:+.0f}; estatísticas={plain.stats}")
-
-    print("\nBusca exata com alfa-beta:")
-    pruned = search(game, state, prune=True, trace=args.trace)
-    print(f"valor={pruned.value:+.0f}; estatísticas={pruned.stats}")
-    assert plain.value == pruned.value == 1
+def run_gui(_args: argparse.Namespace) -> None:
+    from tnt_gui import main as gui_main
+    gui_main()
 
 
-def build_parser() -> argparse.ArgumentParser:
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    commands = parser.add_subparsers(dest="command", required=True)
 
-    toy = subparsers.add_parser("toy", help="mostra o exemplo e resolve a posição")
-    toy.add_argument("--trace", action="store_true", help="imprime a árvore da busca")
-    toy.set_defaults(function=run_toy)
+    toy = commands.add_parser("toy", help="exemplo e busca exata")
+    toy.add_argument("--trace", action="store_true", help="mostra a árvore")
+    toy.set_defaults(run=run_toy)
 
-    play = subparsers.add_parser("play", help="simula uma partida entre agentes")
+    play = commands.add_parser("play", help="partida no exemplo toy")
     play.add_argument("--a", choices=("random", "greedy", "search"), default="search")
     play.add_argument("--b", choices=("random", "greedy", "search"), default="greedy")
     play.add_argument("--depth", type=int, default=4)
     play.add_argument("--seed", type=int, default=0)
-    play.add_argument("--nodes", type=int, default=0, help="0 usa o exemplo toy")
-    play.add_argument("--density", type=float, default=0.25)
-    play.set_defaults(
-        function=lambda args: play_random_or_toy(args)
-    )
+    play.set_defaults(run=run_play)
 
-    experiment = subparsers.add_parser("experiment", help="compara busca com e sem poda")
+    experiment = commands.add_parser("experiment", help="compara com e sem poda")
     experiment.add_argument("--max-n", type=int, default=7)
     experiment.add_argument("--graphs", type=int, default=2)
     experiment.add_argument("--density", type=float, default=0.25)
     experiment.add_argument("--seed", type=int, default=0)
-    experiment.add_argument("--order", action="store_true", help="ordena movimentos por área")
-    experiment.add_argument("--csv", help="arquivo opcional para salvar os resultados")
-    experiment.set_defaults(function=run_experiments)
-    return parser
+    experiment.add_argument("--csv")
+    experiment.set_defaults(run=run_experiment)
 
+    gui = commands.add_parser("gui", help="interface Tkinter do exemplo toy")
+    gui.set_defaults(run=run_gui)
 
-def play_random_or_toy(args: argparse.Namespace) -> None:
-    if args.depth < 1:
-        raise ValueError("A profundidade deve ser positiva.")
-    if not 0 <= args.density <= 1:
-        raise ValueError("A densidade deve estar entre 0 e 1.")
-    if args.nodes == 0:
-        game, state = toy_game()
-    else:
-        if args.nodes < 2:
-            raise ValueError("Use pelo menos dois vértices.")
-        game = random_connected_game(random.Random(args.seed), args.nodes, args.density)
-        state = game.initial_state("v0", f"v{args.nodes - 1}")
-    play_match(game, state, args.a, args.b, depth=args.depth, seed=args.seed)
-
-
-def main() -> None:
-    args = build_parser().parse_args()
-    args.function(args)
+    args = parser.parse_args()
+    args.run(args)
 
 
 if __name__ == "__main__":

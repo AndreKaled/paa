@@ -1,61 +1,76 @@
-# Simulador do TNT Run combinatório
+# TNT Run combinatório
 
-Arquivos:
+CLI em Python padrão e GUI em Tkinter. O `compose.yaml` já configura a imagem e o display.
 
-- `tnt_run.py`: jogo, agentes, busca e experimentos, sem dependências externas;
-- `test_tnt_run.py`: testes automatizados com `unittest`.
+## Executar com Docker Compose
 
-## Comandos
-
-### Exemplo toy e árvore de busca
+### 1. Construir
 
 ```bash
-python3 tnt_run.py toy
+docker compose build
+```
+
+O build executa os testes da lógica e abre a GUI em um display virtual para testar inicialização, jogadas, desfazer e reiniciar.
+
+### 2. Abrir a interface
+
+Em Linux com X11/XWayland:
+
+```bash
+xhost +local:root
+docker compose run --rm tnt
+```
+
+Ao terminar, remova a permissão temporária:
+
+```bash
+xhost -local:root
+```
+
+### 3. Usar a CLI
+
+```bash
+docker compose run --rm tnt python3 tnt_run.py toy --trace
+docker compose run --rm tnt python3 tnt_run.py play --a search --b greedy --depth 4
+docker compose run --rm tnt python3 tnt_run.py experiment --max-n 7 --graphs 2 --seed 3
+```
+
+Para salvar o CSV no diretório atual do computador:
+
+```bash
+docker compose run --rm \
+  -v "$PWD:/dados" \
+  tnt python3 tnt_run.py experiment --csv /dados/resultados.csv
+```
+
+## Representação
+
+No exemplo toy, **x e c são os jogadores**; A e B são apenas nomes de pontos. O caminho jogável é `A-u-x-B-v-w-c`, e os demais quadrados são indisponíveis. O ramo vencedor é `x→B, c→w, x→v`.
+
+- `*`: bloco disponível;
+- `#`: bloco utilizado/destruído;
+- conexões e análises ficam fora do tabuleiro;
+- na GUI, A tem contorno azul, B tem contorno laranja;
+- jogadas vencedoras aparecem em verde e perdedoras em vermelho.
+
+Clique em um bloco legal ou em um botão lateral para jogar. A interface também mostra histórico e árvore da busca e permite desfazer e reiniciar.
+
+## Sem Docker
+
+A CLI não precisa de dependências:
+
+```bash
 python3 tnt_run.py toy --trace
-```
-
-O valor `+1` significa vitória do jogador **da vez na posição avaliada**; `-1`, derrota. A árvore impressa mostra os estados, os movimentos e os retornos da recursão.
-
-### Partida entre agentes
-
-```bash
-python3 tnt_run.py play --a search --b greedy --depth 4 --seed 7
-python3 tnt_run.py play --a random --b greedy --depth 3
-python3 tnt_run.py play --a search --b random --nodes 8 --density 0.3 --depth 4
-```
-
-Agentes disponíveis:
-
-- `random`: escolhe um movimento legal uniformemente;
-- `greedy`: maximiza a diferença de área alcançável após um turno;
-- `search`: escolhe pelo Negamax com alfa-beta e profundidade limitada.
-
-### Comparação exata com e sem poda
-
-```bash
-python3 tnt_run.py experiment --max-n 7 --graphs 2 --seed 3
-python3 tnt_run.py experiment --max-n 8 --graphs 5 --order --csv resultados.csv
-```
-
-Cada linha mostra o tamanho do grafo, o vencedor exato, os estados visitados, as podas e os tempos. `--order` ativa a ordenação de movimentos por área. O CSV pode ser aberto em uma planilha para gerar gráficos.
-
-### Testes
-
-```bash
 python3 -m unittest -v test_tnt_run.py
 ```
 
-## Como modificar
+Para a GUI local, é necessário instalar Tkinter (`python3-tk` no Debian/Ubuntu) e executar `python3 tnt_run.py gui`.
 
-- **Outro exemplo:** altere `toy_game()`, informando vértices, arestas e posições iniciais. Para grafos sem o desenho especial, `render_state()` imprime a lista de adjacências.
-- **Outra heurística:** crie uma função com a mesma assinatura de `area_heuristic(game, state)` e passe-a a `search(..., heuristic=sua_funcao)`.
-- **Outro agente:** acrescente uma regra em `choose_move()` e seu nome nas opções do comando `play`.
-- **Outras instâncias:** use `Game(vertices, edges)` e `game.initial_state(a, b)` diretamente ou altere `random_connected_game()`.
+## Modificar
 
-## Relação com a análise de complexidade
+- **Exemplo:** vértices, arestas, posições e `layout` em `toy_game()`;
+- **Heurística:** função com o formato de `area_heuristic(game, state)`, passada a `search(..., heuristic=sua_funcao)`;
+- **Agente:** nova regra em `choose_move()` e novo nome nas opções de `--a` e `--b`;
+- **Instância própria:** `Game(vertices, edges)` e `game.initial_state(a, b)`.
 
-`search(..., depth=None)` executa uma DFS completa com backtracking. Não há memoização, tabela de transposição nem armazenamento da árvore: cada chamada guarda apenas o estado e os dados do ramo atual. Como cada movimento remove um bloco, a profundidade é limitada por `|R|`. Isso auxilia a visualizar o algoritmo usado na discussão de pertinência a PSPACE.
-
-`depth=N` ativa a busca heurística e não deve ser usado como evidência do algoritmo exato. `--trace` é apropriado apenas para árvores pequenas, pois produz muita saída, embora não armazene o histórico em memória.
-
-**O script não prova PSPACE-dificuldade.** Redução, gadgets, prova de pertinência e análise formal do espaço continuam sendo etapas matemáticas manuais exigidas pela especificação.
+`search(..., depth=None)` faz DFS exata com backtracking, sem memoização e sem guardar a árvore. `depth=N` ativa a heurística. O programa ilustra a busca, mas não substitui a prova manual de PSPACE-dificuldade.
